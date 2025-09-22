@@ -20,13 +20,51 @@ SERVER_IP=$(curl -s ifconfig.me)
 # Обновление системы
 echo -e "${YELLOW}📦 Обновление системы...${NC}"
 apt update && apt upgrade -y
-apt install curl ufw -y
+apt install curl -y
 
-# Настройка фаервола (БЕЗОПАСНО - сначала разрешаем SSH)
+# ПРОСТАЯ настройка фаервола через iptables (без UFW!)
 echo -e "${YELLOW}🔥 Настройка фаервола...${NC}"
-ufw allow ssh
-ufw allow 443/tcp
-ufw --force enable
+
+# Останавливаем и отключаем UFW если установлен
+systemctl stop ufw 2>/dev/null
+systemctl disable ufw 2>/dev/null
+
+# Сбрасываем все правила iptables
+iptables -F
+iptables -X
+iptables -t nat -F
+iptables -t nat -X
+ip6tables -F
+ip6tables -X
+
+# Базовые правила безопасности
+iptables -P INPUT DROP
+iptables -P FORWARD DROP
+iptables -P OUTPUT ACCEPT
+
+# Разрешаем localhost
+iptables -A INPUT -i lo -j ACCEPT
+iptables -A OUTPUT -o lo -j ACCEPT
+
+# Разрешаем установленные соединения
+iptables -A INPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+
+# Разрешаем SSH (порт 22) - ВАЖНО!
+iptables -A INPUT -p tcp --dport 22 -j ACCEPT
+
+# Разрешаем XRay (порт 443)
+iptables -A INPUT -p tcp --dport 443 -j ACCEPT
+
+# Для IPv6 (если используется)
+ip6tables -P INPUT DROP
+ip6tables -P FORWARD DROP
+ip6tables -P OUTPUT ACCEPT
+ip6tables -A INPUT -i lo -j ACCEPT
+ip6tables -A INPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+ip6tables -A INPUT -p tcp --dport 22 -j ACCEPT
+ip6tables -A INPUT -p tcp --dport 443 -j ACCEPT
+
+echo -e "${GREEN}✅ Фаервол настроен через iptables${NC}"
 
 # Установка XRay
 echo -e "${YELLOW}📥 Установка XRay...${NC}"
@@ -143,13 +181,14 @@ fi
 echo -e "${YELLOW}🔍 Проверка работы на порту 443...${NC}"
 if netstat -tulpn | grep -q :443; then
     echo -e "${GREEN}✅ Порт 443 открыт и слушается${NC}"
-    
-    # Проверяем какой процесс слушает порт
-    LISTENER=$(netstat -tulpn | grep :443 | awk '{print $7}')
-    echo -e "${YELLOW}📡 Порт 443 слушает: $LISTENER${NC}"
 else
     echo -e "${RED}❌ Порт 443 не слушается${NC}"
 fi
+
+# Сохраняем правила iptables
+echo -e "${YELLOW}💾 Сохранение правил фаервола...${NC}"
+apt install iptables-persistent -y
+netfilter-persistent save
 
 # Вывод информации для подключения
 echo -e "${GREEN}"
@@ -175,24 +214,6 @@ echo "🎭 Маскировка под: $SITE_DOMAIN"
 echo "================================================"
 echo -e "${NC}"
 
-# Варианты использования
-echo -e "${YELLOW}💡 ВАРИАНТЫ ПОДКЛЮЧЕНИЯ:${NC}"
-echo ""
-echo "1. 📱 Прямое подключение по IP:"
-echo "   • Адрес: $SERVER_IP"
-echo "   • Порт: 443"
-echo "   • ID: $UUID"
-echo "   • Public Key: $PUBLIC_KEY"
-echo "   • Short ID: $SHORT_ID1"
-echo "   • SNI: $SITE_DOMAIN"
-echo ""
-echo "2. 🌐 Через домен + Cloudflare (рекомендуется):"
-echo "   • Купите домен или используйте бесплатный"
-echo "   • В Cloudflare: A-запись ваш-домен → $SERVER_IP"
-echo "   • Включите оранжевое облачко"
-echo "   • Адрес: ваш-домен (вместо IP)"
-echo ""
-
 # Создание файла с настройками
 cat > /root/xray-config.txt << EOF
 XRay Reality Configuration
@@ -203,6 +224,12 @@ SERVER INFO:
 IP Address: $SERVER_IP
 Port: 443
 Generated: $(date)
+
+FIREWALL STATUS:
+----------------
+Port 22 (SSH): OPEN
+Port 443 (XRay): OPEN
+Other ports: BLOCKED
 
 CLIENT CONFIGURATION:
 ---------------------
@@ -222,27 +249,21 @@ Short ID: $SHORT_ID1
 SNI (Server Name): $SITE_DOMAIN
 Masked as: $SITE_DOMAIN
 
-QUICK CONFIG URL (для некоторых клиентов):
-------------------------------------------
-vless://$UUID@$SERVER_IP:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=$SITE_DOMAIN&fp=chrome&pbk=$PUBLIC_KEY&sid=$SHORT_ID1&type=tcp#XRay-Reality
-
-USAGE INSTRUCTIONS:
--------------------
-1. Установите клиент (v2rayN, Shadowrocket, etc.)
-2. Добавьте новую конфигурацию
-3. Заполните параметры как указано выше
-4. Включите подключение
+FIREWALL RULES:
+---------------
+• SSH (port 22): ALLOW
+• XRay (port 443): ALLOW  
+• All other ports: DENY
 
 TROUBLESHOOTING:
 ----------------
 • Проверить статус: systemctl status xray
 • Посмотреть логи: journalctl -u xray -f
-• Перезапустить: systemctl restart xray
+• Проверить порты: netstat -tulpn | grep :443
+• Правила фаервола: iptables -L -n
 EOF
 
 echo -e "${GREEN}📁 Полные настройки сохранены в: /root/xray-config.txt${NC}"
-echo -e "${YELLOW}🔧 Для просмотра логов: journalctl -u xray -f${NC}"
-echo -e "${YELLOW}🔄 Для перезапуска: systemctl restart xray${NC}"
 
 # Финальная проверка
 echo -e "${YELLOW}⏳ Выполняем финальную проверку...${NC}"
@@ -250,6 +271,7 @@ sleep 2
 
 if systemctl is-active --quiet xray && netstat -tulpn | grep -q :443; then
     echo -e "${GREEN}✅ Всё работает отлично! Можете настраивать клиент.${NC}"
+    echo -e "${YELLOW}🔧 Проверьте подключение с клиента${NC}"
 else
     echo -e "${RED}❌ Есть проблемы с запуском. Проверьте логи.${NC}"
 fi
